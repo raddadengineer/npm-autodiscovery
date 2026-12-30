@@ -76,9 +76,11 @@ type Config struct {
 	LabelPrefix string `json:"label_prefix"`
 
 	// Server & Web Dashboard Settings
-	DashboardEnabled bool   `json:"dashboard_enabled"` // If false, HTTP web server is disabled (headless worker agent)
-	Port             int    `json:"port"`
-	LogLevel         string `json:"log_level"`
+	DashboardEnabled   bool   `json:"dashboard_enabled"` // If false, HTTP web server is disabled (headless worker agent)
+	Port               int    `json:"port"`
+	LogLevel           string `json:"log_level"`
+	APIAuthToken       string `json:"-"`                                // Optional bearer/X-API-Token auth for /api/* (except /api/status and /api/cluster/report) and /metrics
+	CORSAllowedOrigins string `json:"cors_allowed_origins,omitempty"` // Comma-separated allowed origins, "*" (default when empty), or "none"/"same-origin"
 
 	// Multi-Node Cluster & Telemetry Push Settings
 	MainNodeURL  string        `json:"main_node_url"`  // URL of central main node (e.g. "http://192.168.1.10:8080") to push worker telemetry
@@ -260,6 +262,8 @@ func LoadFromEnv() (*Config, error) {
 		DashboardEnabled:           dashboardEnabled,
 		Port:                       port,
 		LogLevel:                   strings.ToLower(getEnv("LOG_LEVEL", "info")),
+		APIAuthToken:               getEnv("API_AUTH_TOKEN", ""),
+		CORSAllowedOrigins:         getEnv("CORS_ALLOWED_ORIGINS", ""),
 		MainNodeURL:                mainNodeURL,
 		ClusterToken:               clusterToken,
 		PushInterval:               pushInterval,

@@ -1248,7 +1248,7 @@ function renderProxiesTable(filterText = '') {
 
     let locationBadge = '';
     if (proxy.locations && proxy.locations.length > 0) {
-      locationBadge = `<div style="margin-top: 4px;"><span class="badge" style="background: rgba(0, 242, 254, 0.12); color: #00f2fe; font-size: 0.7rem;" title="Custom Locations: ${proxy.locations.map(l => l.path).join(', ')}"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px; margin-right:3px;"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>${proxy.locations.length} Locations</span></div>`;
+      locationBadge = `<div style="margin-top: 4px;"><span class="badge" style="background: rgba(0, 242, 254, 0.12); color: #00f2fe; font-size: 0.7rem;" title="Custom Locations: ${proxy.locations.map(l => escapeHtml(l.path)).join(', ')}"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px; margin-right:3px;"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>${proxy.locations.length} Locations</span></div>`;
     }
 
     let replicaBadge = '';
@@ -1554,7 +1554,7 @@ function showProxyModal(domainKey) {
 
       <div>
         <label class="text-muted" style="font-size: 0.75rem; text-transform: uppercase;">Forward Destination</label>
-        <div><code>${proxy.forward_scheme}://${proxy.forward_host}:${proxy.forward_port}</code></div>
+        <div><code>${escapeHtml(proxy.forward_scheme)}://${escapeHtml(proxy.forward_host)}:${proxy.forward_port}</code></div>
       </div>
 
       <div>
@@ -1690,19 +1690,22 @@ lxc config set ${container.name} user.npm.ssl.enabled="false"`;
   ${escapeHtml(container.name)}:
     # ...
     labels:
-      - "npm.frontend.domain=${domain}"
+      - "npm.frontend.domain=${escapeHtml(domain)}"
       - "npm.frontend.port=${port}"
       - "npm.ssl.enabled=false"
       - "npm.websocket=true"
       - "npm.block_exploits=true"</code></pre>
       </div>
 
-      <button class="btn btn-primary mt-4" onclick="copySnippet('${domain}', ${port}, '${escapeHtml(container.name)}')">
+      <button class="btn btn-primary mt-4" id="btn-copy-docker-snippet">
         Copy YAML Snippet
       </button>
     `;
 
     modal.style.display = 'flex';
+    document.getElementById('btn-copy-docker-snippet').onclick = () => {
+      copySnippet(domain, port, container.name);
+    };
   }
 }
 
@@ -2743,7 +2746,10 @@ function viewConnectedNode(nodeId) {
   closeAddNodeModal();
   switchTab('cluster-view');
   setTimeout(() => {
-    const card = document.querySelector(`.node-card[data-node-id="${nodeId}"]`);
+    const escapedId = (window.CSS && typeof window.CSS.escape === 'function')
+      ? window.CSS.escape(nodeId)
+      : String(nodeId).replace(/["\\]/g, '\\$&');
+    const card = document.querySelector(`.node-card[data-node-id="${escapedId}"]`);
     if (card) {
       card.scrollIntoView({ behavior: 'smooth', block: 'center' });
       card.classList.add('node-card-highlight');

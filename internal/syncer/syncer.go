@@ -758,6 +758,7 @@ func (s *Syncer) reconcileProxyInNPM(ctx context.Context, inspect *docker.Contai
 		SSLForced:             proxyCfg.SSLForced,
 		HSTSEnabled:           proxyCfg.HSTSEnabled,
 		HSTSSubdomains:        proxyCfg.HSTSSubdomains,
+		TrustForwardedProto:   proxyCfg.TrustForwardedProto,
 		CachingEnabled:        proxyCfg.CachingEnabled,
 		AllowWebsocketUpgrade: proxyCfg.AllowWebsocketUpgrade,
 		BlockExploits:         proxyCfg.BlockExploits,
@@ -2870,6 +2871,9 @@ func isUpdateRequired(existing *npm.ProxyHost, desired *npm.ProxyHostRequest) (b
 	}
 	if bool(existing.HSTSSubdomains) != desired.HSTSSubdomains {
 		return true, "HSTS subdomains setting changed"
+	}
+	if bool(existing.TrustForwardedProto) != desired.TrustForwardedProto {
+		return true, "trust forwarded proto setting changed"
 	}
 	if normalizeID(existing.AccessListID) != normalizeID(desired.AccessListID) {
 		return true, fmt.Sprintf("access list ID changed from %v to %v", existing.AccessListID, desired.AccessListID)

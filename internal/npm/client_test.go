@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -209,5 +211,180 @@ func TestNPMClientStreamsCRUD(t *testing.T) {
 	// 3. DeleteStream
 	if err := client.DeleteStream(ctx, 10); err != nil {
 		t.Fatalf("DeleteStream failed: %v", err)
+	}
+}
+
+func TestNPMClient2FAChallenge(t *testing.T) {
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tokens" && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"requires_2fa":true,"challenge_token":"abc"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(mockServer.URL, "admin@test.com", "secret123", 5*time.Second)
+	err := client.Authenticate(context.Background())
+	if err == nil {
+		t.Fatal("expected error when NPM requires 2FA, got nil")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "2fa") {
+		t.Errorf("expected 2FA error message, got: %v", err)
+	}
+	connected, _, _ := client.Status()
+	if connected {
+		t.Error("expected client connected state to be false when 2FA is required")
+	}
+}
+
+func TestNPMClientRateLimitBackoff(t *testing.T) {
+	var hits int32
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tokens" && r.Method == http.MethodPost {
+			atomic.AddInt32(&hits, 1)
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"Too many login attempts"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(mockServer.URL, "admin@test.com", "secret123", 5*time.Second)
+	if err := client.Authenticate(context.Background()); err == nil {
+		t.Fatal("expected error on 429 response")
+	}
+	if err := client.Authenticate(context.Background()); err == nil || !strings.Contains(err.Error(), "rate-limited") {
+		t.Fatalf("expected immediate rate-limited short-circuit error, got: %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Errorf("expected server to be hit exactly once due to backoff, got %d", got)
+	}
+}
+
+func TestNPMClientTokenRefresh(t *testing.T) {
+	var postCalls int32
+	var getCalls int32
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/tokens" && r.Method == http.MethodPost:
+			atomic.AddInt32(&postCalls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TokenResponse{
+				Token:   "initial-token",
+				Expires: time.Now().Add(2 * time.Minute).Format(time.RFC3339),
+			})
+		case r.URL.Path == "/api/tokens" && r.Method == http.MethodGet:
+			atomic.AddInt32(&getCalls, 1)
+			if r.Header.Get("Authorization") != "Bearer initial-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TokenResponse{
+				Token:   "refreshed-token",
+				Expires: time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+			})
+		case r.URL.Path == "/api/nginx/proxy-hosts" && r.Method == http.MethodGet:
+			if r.Header.Get("Authorization") != "Bearer refreshed-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(mockServer.URL, "admin@test.com", "secret123", 5*time.Second)
+	ctx := context.Background()
+
+	if err := client.Authenticate(ctx); err != nil {
+		t.Fatalf("Authenticate failed: %v", err)
+	}
+	if _, err := client.GetProxyHosts(ctx); err != nil {
+		t.Fatalf("GetProxyHosts failed: %v", err)
+	}
+
+	if atomic.LoadInt32(&postCalls) != 1 {
+		t.Errorf("expected 1 POST /api/tokens call, got %d", postCalls)
+	}
+	if atomic.LoadInt32(&getCalls) != 1 {
+		t.Errorf("expected 1 GET /api/tokens refresh call, got %d", getCalls)
+	}
+}
+
+func TestCreateProxyHostNormalizesCertificateAndTrustForwardedProto(t *testing.T) {
+	var received []map[string]interface{}
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/tokens":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TokenResponse{
+				Token:   "tok",
+				Expires: time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+			})
+		case r.URL.Path == "/api/nginx/proxy-hosts" && r.Method == http.MethodPost:
+			var raw map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			received = append(received, raw)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(ProxyHost{
+				ID:                  len(received),
+				DomainNames:         []string{"app.local"},
+				TrustForwardedProto: FlexBool(true),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(mockServer.URL, "admin@test.com", "secret123", 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := client.CreateProxyHost(ctx, &ProxyHostRequest{
+		DomainNames:         []string{"app.local"},
+		ForwardScheme:       "http",
+		ForwardHost:         "127.0.0.1",
+		ForwardPort:         8080,
+		CertificateID:       "7",
+		TrustForwardedProto: true,
+	}); err != nil {
+		t.Fatalf("CreateProxyHost (string cert) failed: %v", err)
+	}
+
+	if _, err := client.CreateProxyHost(ctx, &ProxyHostRequest{
+		DomainNames:         []string{"app2.local"},
+		ForwardScheme:       "http",
+		ForwardHost:         "127.0.0.1",
+		ForwardPort:         8081,
+		CertificateID:       nil,
+		TrustForwardedProto: false,
+	}); err != nil {
+		t.Fatalf("CreateProxyHost (nil cert) failed: %v", err)
+	}
+
+	if len(received) != 2 {
+		t.Fatalf("expected 2 payloads, got %d", len(received))
+	}
+	if got, ok := received[0]["certificate_id"].(float64); !ok || got != 7 {
+		t.Errorf("expected certificate_id 7 (number), got %#v", received[0]["certificate_id"])
+	}
+	if got, ok := received[0]["trust_forwarded_proto"].(bool); !ok || !got {
+		t.Errorf("expected trust_forwarded_proto true, got %#v", received[0]["trust_forwarded_proto"])
+	}
+	if got, ok := received[1]["certificate_id"].(float64); !ok || got != 0 {
+		t.Errorf("expected certificate_id 0 (number) for nil, got %#v", received[1]["certificate_id"])
+	}
+	if got, ok := received[1]["trust_forwarded_proto"].(bool); !ok || got {
+		t.Errorf("expected trust_forwarded_proto false, got %#v", received[1]["trust_forwarded_proto"])
 	}
 }

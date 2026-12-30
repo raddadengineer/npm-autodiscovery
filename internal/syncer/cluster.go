@@ -813,6 +813,7 @@ func (r *ClusterRegistry) GetNodes(localNode ClusterNodeInfo) []ClusterNodeInfo 
 				for i, c := range cfgs {
 					cfgCopy := *c
 					cfgCopy.HasSecret = cfgCopy.TokenSecret != ""
+					cfgCopy.TokenSecret = "" // never expose plaintext PVE secret in API node listings
 					cp.PVEConfigs[i] = cfgCopy
 					if c.Enabled {
 						anyEnabled = true
@@ -1054,6 +1055,13 @@ func (s *Syncer) GetClusterNodes() []ClusterNodeInfo {
 	}
 
 	localCfgs := s.GetNodePVEConfigs(localNodeID)
+	safeLocalCfgs := make([]PVEConfig, len(localCfgs))
+	for i, c := range localCfgs {
+		cp := c
+		cp.HasSecret = cp.TokenSecret != ""
+		cp.TokenSecret = "" // never expose plaintext PVE secret in API node listings
+		safeLocalCfgs[i] = cp
+	}
 
 	localNode := ClusterNodeInfo{
 		NodeID:                localNodeID,
@@ -1075,8 +1083,8 @@ func (s *Syncer) GetClusterNodes() []ClusterNodeInfo {
 		PVEVerifySSL:          s.cfg.PVEVerifySSL,
 		PVEPreferredInterface: s.cfg.PVEPreferredInterface,
 		PVEAllowedSubnets:     s.cfg.PVEAllowedSubnets,
-		PVEConfigs:            localCfgs,
-		PVEEndpointCount:      len(localCfgs),
+		PVEConfigs:            safeLocalCfgs,
+		PVEEndpointCount:      len(safeLocalCfgs),
 		LXDConnected:          overview.LXDConnected,
 		ContainerCount:        overview.RunningContainers + overview.PVERunningContainers + overview.LXDRunningContainers,
 		ProxyCount:            len(localProxies),

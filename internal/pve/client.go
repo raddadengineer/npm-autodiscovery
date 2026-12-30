@@ -8,10 +8,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxPVEResponseBytes = 10 << 20 // 10 MiB safety cap
 
 // Client is a Proxmox VE REST API client.
 type Client struct {
@@ -47,6 +50,10 @@ func NewClient(
 	cleanURL := strings.TrimRight(rawURL, "/")
 	if !strings.HasPrefix(cleanURL, "http://") && !strings.HasPrefix(cleanURL, "https://") {
 		cleanURL = "https://" + cleanURL
+	}
+	parsedURL, err := url.Parse(cleanURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return nil, fmt.Errorf("pve: invalid baseURL %q (must be a valid http or https URL)", rawURL)
 	}
 
 	subnets, err := ParseSubnets(allowedSubnetsStr)
@@ -110,7 +117,7 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string) ([]byte
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPVEResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("pve reading response failed: %w", err)
 	}

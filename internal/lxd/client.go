@@ -15,6 +15,8 @@ import (
 )
 
 // Standard socket paths for Canonical LXD and LinuxContainers Incus
+const maxLXDResponseBytes = 10 << 20 // 10 MiB safety cap
+
 var standardSocketPaths = []string{
 	"/var/snap/lxd/common/lxd/unix.socket", // Canonical Snap LXD
 	"/var/lib/incus/unix.socket",          // Incus
@@ -107,7 +109,7 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string) ([]byte
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLXDResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("lxd reading response failed: %w", err)
 	}
