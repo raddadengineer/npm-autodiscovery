@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.2.3] — 2026-12-30
+
+### Changed
+- **Signal Slate UI Redesign** (`web/public/`):
+  - Replaced `Plus Jakarta Sans` + `JetBrains Mono` with **`IBM Plex Sans`** + **`IBM Plex Mono`**, added `tabular-nums` for metrics/axes/counters, and raised functional/body text to a `>= 0.72rem` / `0.78rem` legibility floor.
+  - Migrated to neutral-tinted OKLCH slate surface tokens with a single **Signal Teal** accent (`oklch(74% 0.125 182)`) and dark button ink (`oklch(14% 0.012 250)`) for WCAG AA contrast everywhere, including input placeholders.
+  - Removed radial background blobs, all `backdrop-filter` glassmorphism, `background-clip: text` gradient headings, colored `box-shadow` glows, decorative pulsing dots, `border-left: 4px` toast side-tabs, and hardcoded neon inline colors.
+  - Converted 9 floating KPI cards into a unified hairline-divided compact summary strip, flattened header pills into an inline telemetry bar, converted pill tabs into underline navigation, flattened nested modal/inspector containers, and fixed skipped `<h4>` → `<h3>` headings in Setup Guides.
+  - Cleaned up `favicon.svg` to flat geometric slate + teal bars without SVG glow filters.
+  - Verified **0 anti-patterns, 0 advisories** with live headless `impeccable detect` against the running Go binary.
+
 ## [v2.2.2] — 2026-12-30
 
 ### Security
