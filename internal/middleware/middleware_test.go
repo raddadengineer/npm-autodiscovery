@@ -137,3 +137,63 @@ func TestGenerateNginxConfigEmpty(t *testing.T) {
 		t.Errorf("expected empty string for empty config, got %q", out)
 	}
 }
+
+func TestCORSAllowlistAndSecurity(t *testing.T) {
+	// 1. CORS without explicit origins must NOT reflect $http_origin with credentials
+	open := GenerateNginxConfig(&Config{CORS: true})
+	if strings.Contains(open, "$http_origin") {
+		t.Errorf("open CORS must not reflect $http_origin:\n%s", open)
+	}
+	if strings.Contains(open, "Access-Control-Allow-Credentials") {
+		t.Errorf("open CORS must not emit Access-Control-Allow-Credentials:\n%s", open)
+	}
+	if !strings.Contains(open, "'Access-Control-Allow-Origin' '*'") {
+		t.Errorf("open CORS should emit wildcard origin:\n%s", open)
+	}
+
+	// 2. Single explicit origin
+	single := GenerateNginxConfig(&Config{
+		CORS:        true,
+		CORSOrigins: []string{"https://app.example.com"},
+	})
+	if !strings.Contains(single, "'Access-Control-Allow-Origin' 'https://app.example.com'") {
+		t.Errorf("single origin CORS missing exact origin:\n%s", single)
+	}
+	if !strings.Contains(single, "'Access-Control-Allow-Credentials' 'true'") {
+		t.Errorf("single origin CORS missing credentials header:\n%s", single)
+	}
+	if !strings.Contains(single, "'Vary' 'Origin'") {
+		t.Errorf("single origin CORS missing Vary header:\n%s", single)
+	}
+
+	// 3. Multiple explicit origins
+	multi := GenerateNginxConfig(&Config{
+		CORS:        true,
+		CORSOrigins: []string{"https://app.example.com", "https://admin.example.com"},
+	})
+	if !strings.Contains(multi, `https://app\.example\.com|https://admin\.example\.com`) {
+		t.Errorf("multi origin CORS missing regex allowlist:\n%s", multi)
+	}
+	if !strings.Contains(multi, "set $cors_origin $http_origin;") {
+		t.Errorf("multi origin CORS missing $cors_origin assignment:\n%s", multi)
+	}
+}
+
+func TestNginxDirectiveInjectionRejected(t *testing.T) {
+	out := GenerateNginxConfig(&Config{
+		StripPrefix: "/api; return 200 'pwned'",
+		IPWhitelist: []string{"10.0.0.1; return 200;", "192.168.1.0/24"},
+		RateLimit:   "10r/s;\nadd_header X-Evil 1",
+		CORS:        true,
+		CORSOrigins: []string{"https://good.example.com", "https://evil.example.com'; return 200;"},
+	})
+	if strings.Contains(out, "return 200") || strings.Contains(out, "X-Evil") {
+		t.Errorf("injection payload leaked into generated nginx config:\n%s", out)
+	}
+	if !strings.Contains(out, "allow 192.168.1.0/24;") {
+		t.Errorf("valid CIDR should still be emitted:\n%s", out)
+	}
+	if !strings.Contains(out, "'https://good.example.com'") {
+		t.Errorf("valid CORS origin should still be emitted:\n%s", out)
+	}
+}

@@ -118,6 +118,16 @@ func TestClusterReportAndNodesEndpoints(t *testing.T) {
 		t.Fatalf("expected HTTP 401 Unauthorized without token, got %d", rr.Code)
 	}
 
+	// 1b. Test POST /api/cluster/report with wrong token (should be 401 Unauthorized)
+	req = httptest.NewRequest(http.MethodPost, "/api/cluster/report", strings.NewReader(reportJSON))
+	req.Header.Set("X-Cluster-Token", "wrong-secret-token")
+	rr = httptest.NewRecorder()
+	srv.handleClusterReport(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 Unauthorized with wrong token, got %d", rr.Code)
+	}
+
 	// 2. Test POST /api/cluster/report with valid token
 	req = httptest.NewRequest(http.MethodPost, "/api/cluster/report", strings.NewReader(reportJSON))
 	req.Header.Set("X-Cluster-Token", "super-secret-token")
@@ -471,5 +481,178 @@ func TestNPMMetricsOverviewAndProbeEndpoints(t *testing.T) {
 	}
 	if reqsData["requests"] == nil {
 		t.Errorf("expected 'requests' array in response")
+	}
+}
+
+func TestClusterNodesMasksProxmoxSecrets(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
+	cfg := &config.Config{
+		HostID:       "controller-secret-test",
+		HostIP:       "192.168.1.10",
+		Port:         8080,
+		NPMURL:       "http://127.0.0.1:81",
+		ClusterToken: "token-123",
+	}
+
+	syncEngine := syncer.NewSyncer(cfg, nil, nil)
+	srv := NewServer(cfg, syncEngine, nil)
+
+	// Configure PVE secrets for both controller and remote worker
+	if err := syncEngine.SetNodePVEConfig("controller-secret-test", syncer.PVEConfig{
+		ID:          "pve-ctrl",
+		Name:        "Controller PVE",
+		Enabled:     true,
+		URL:         "https://192.168.1.100:8006",
+		TokenID:     "root@pam!ctrl",
+		TokenSecret: "CTRL_PLAINTEXT_SECRET_999",
+	}); err != nil {
+		t.Fatalf("failed to set controller PVE config: %v", err)
+	}
+	if err := syncEngine.RegisterNodeReport(syncer.NodeReport{
+		NodeID: "worker-secret-test",
+		NodeIP: "192.168.1.50",
+	}); err != nil {
+		t.Fatalf("failed to register worker node: %v", err)
+	}
+	if err := syncEngine.SetNodePVEConfig("worker-secret-test", syncer.PVEConfig{
+		ID:          "pve-wrk",
+		Name:        "Worker PVE",
+		Enabled:     true,
+		URL:         "https://192.168.1.101:8006",
+		TokenID:     "root@pam!wrk",
+		TokenSecret: "WORKER_PLAINTEXT_SECRET_888",
+	}); err != nil {
+		t.Fatalf("failed to set worker PVE config: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/cluster/nodes", nil)
+	rr := httptest.NewRecorder()
+	srv.handleClusterNodes(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, "CTRL_PLAINTEXT_SECRET_999") {
+		t.Errorf("controller PVE token_secret leaked in GET /api/cluster/nodes")
+	}
+	if strings.Contains(body, "WORKER_PLAINTEXT_SECRET_888") {
+		t.Errorf("worker PVE token_secret leaked in GET /api/cluster/nodes")
+	}
+
+	var resp struct {
+		Nodes []syncer.ClusterNodeInfo `json:"nodes"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed decoding response: %v", err)
+	}
+	for _, n := range resp.Nodes {
+		for _, c := range n.PVEConfigs {
+			if c.TokenSecret != "" {
+				t.Errorf("node %s config %s still had non-empty token_secret", n.NodeID, c.ID)
+			}
+			if !c.HasSecret {
+				t.Errorf("node %s config %s should report has_secret=true", n.NodeID, c.ID)
+			}
+		}
+	}
+}
+
+func TestAPIAuthTokenMiddleware(t *testing.T) {
+	cfg := &config.Config{
+		HostID:       "auth-test",
+		APIAuthToken: "top-secret-api-token",
+	}
+	syncEngine := syncer.NewSyncer(cfg, nil, nil)
+	srv := NewServer(cfg, syncEngine, nil)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", srv.handleStatus)
+	mux.HandleFunc("/api/proxies", srv.handleProxies)
+	mux.HandleFunc("/metrics", srv.handleMetrics)
+	handler := srv.withMiddleware(mux)
+
+	// 1. /api/status remains accessible without API token for Docker healthchecks
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected /api/status HTTP 200 without token, got %d", rr.Code)
+	}
+
+	// 2. /api/proxies without token -> 401
+	req = httptest.NewRequest(http.MethodGet, "/api/proxies", nil)
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected /api/proxies HTTP 401 without token, got %d", rr.Code)
+	}
+
+	// 3. /api/proxies with wrong token -> 401
+	req = httptest.NewRequest(http.MethodGet, "/api/proxies", nil)
+	req.Header.Set("X-API-Token", "wrong-token")
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected /api/proxies HTTP 401 with wrong token, got %d", rr.Code)
+	}
+
+	// 4. /api/proxies with valid X-API-Token -> 200
+	req = httptest.NewRequest(http.MethodGet, "/api/proxies", nil)
+	req.Header.Set("X-API-Token", "top-secret-api-token")
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected /api/proxies HTTP 200 with X-API-Token, got %d", rr.Code)
+	}
+
+	// 5. /metrics with valid Bearer token -> 200
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer top-secret-api-token")
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected /metrics HTTP 200 with Bearer token, got %d", rr.Code)
+	}
+}
+
+func TestCORSAllowedOriginsMiddleware(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// 1. Explicit allowlist
+	srv := &Server{cfg: &config.Config{CORSAllowedOrigins: "https://dash.example.com, https://ops.example.com"}}
+	h := srv.withMiddleware(okHandler)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/proxies", nil)
+	req.Header.Set("Origin", "https://dash.example.com")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "https://dash.example.com" {
+		t.Errorf("expected allowed origin echoed, got %q", got)
+	}
+	if !strings.Contains(rr.Header().Get("Vary"), "Origin") {
+		t.Errorf("expected Vary: Origin header, got %q", rr.Header().Get("Vary"))
+	}
+
+	// Disallowed origin
+	req = httptest.NewRequest(http.MethodGet, "/api/proxies", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("expected no Access-Control-Allow-Origin for disallowed origin, got %q", got)
+	}
+
+	// 2. "none" omits header entirely
+	srvNone := &Server{cfg: &config.Config{CORSAllowedOrigins: "none"}}
+	hNone := srvNone.withMiddleware(okHandler)
+	req = httptest.NewRequest(http.MethodGet, "/api/proxies", nil)
+	req.Header.Set("Origin", "https://dash.example.com")
+	rr = httptest.NewRecorder()
+	hNone.ServeHTTP(rr, req)
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("expected no Access-Control-Allow-Origin when set to none, got %q", got)
 	}
 }

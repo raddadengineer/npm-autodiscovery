@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -131,15 +132,64 @@ func (s *Server) Stop(ctx context.Context) error {
 
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		var corsCfg string
+		if s.cfg != nil {
+			corsCfg = strings.TrimSpace(s.cfg.CORSAllowedOrigins)
+		}
+
+		if corsCfg == "" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if !strings.EqualFold(corsCfg, "none") && !strings.EqualFold(corsCfg, "same-origin") {
+			reqOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+			for _, allowed := range strings.Split(corsCfg, ",") {
+				allowed = strings.TrimSpace(allowed)
+				if allowed == "" {
+					continue
+				}
+				if allowed == "*" {
+					w.Header().Set("Access-Control-Allow-Origin", "*")
+					break
+				}
+				if reqOrigin != "" && strings.EqualFold(reqOrigin, allowed) {
+					w.Header().Set("Access-Control-Allow-Origin", reqOrigin)
+					w.Header().Add("Vary", "Origin")
+					break
+				}
+			}
+		}
+
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Token, X-Cluster-Token")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
 			return
+		}
+
+		// Optional API authentication for management endpoints and Prometheus metrics
+		if s.cfg != nil && s.cfg.APIAuthToken != "" {
+			path := r.URL.Path
+			isProtected := (strings.HasPrefix(path, "/api/") && path != "/api/status" && path != "/api/cluster/report") || path == "/metrics"
+			if isProtected {
+				provided := strings.TrimSpace(r.Header.Get("X-API-Token"))
+				if provided == "" {
+					authHeader := r.Header.Get("Authorization")
+					if strings.HasPrefix(authHeader, "Bearer ") {
+						provided = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+					}
+				}
+				if provided == "" {
+					provided = strings.TrimSpace(r.URL.Query().Get("token"))
+				}
+				if subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.APIAuthToken)) != 1 {
+					http.Error(w, "Unauthorized: Invalid or missing API token", http.StatusUnauthorized)
+					return
+				}
+			}
 		}
 
 		next.ServeHTTP(w, r)
@@ -443,6 +493,7 @@ func (s *Server) handleClusterNodes(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB limit
 		var body struct {
 			Action string `json:"action"`
 			NodeID string `json:"node_id"`
@@ -554,12 +605,13 @@ func (s *Server) handleClusterReport(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
 			token = strings.TrimPrefix(authHeader, "Bearer ")
 		}
-		if token != s.cfg.ClusterToken {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.ClusterToken)) != 1 {
 			http.Error(w, "Unauthorized: Invalid cluster authentication token", http.StatusUnauthorized)
 			return
 		}
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20) // 4 MiB limit
 	var report syncer.NodeReport
 	if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
 		http.Error(w, fmt.Sprintf("Invalid JSON telemetry payload: %v", err), http.StatusBadRequest)
@@ -678,6 +730,7 @@ func (s *Server) handleNodeProxmox(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, resp)
 
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB limit
 		rawBytes, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "Failed reading request body", http.StatusBadRequest)
@@ -809,6 +862,7 @@ func (s *Server) handleLocalProxmoxConfig(w http.ResponseWriter, r *http.Request
 		s.writeJSON(w, http.StatusOK, resp)
 
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB limit
 		var pveCfg syncer.PVEConfig
 		if err := json.NewDecoder(r.Body).Decode(&pveCfg); err != nil {
 			http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
@@ -839,6 +893,7 @@ func (s *Server) handleProxmoxTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB limit
 	var req struct {
 		NodeID             string `json:"node_id"`
 		ConfigID           string `json:"config_id"`

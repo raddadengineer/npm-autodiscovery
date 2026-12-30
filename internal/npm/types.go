@@ -1,6 +1,10 @@
 package npm
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
 
 // AuthRequest represents credentials sent to /api/tokens.
 type AuthRequest struct {
@@ -10,8 +14,10 @@ type AuthRequest struct {
 
 // TokenResponse represents the JWT token returned by /api/tokens.
 type TokenResponse struct {
-	Token   string `json:"token"`
-	Expires string `json:"expires"`
+	Token          string `json:"token"`
+	Expires        string `json:"expires"`
+	Requires2FA    bool   `json:"requires_2fa,omitempty"`
+	ChallengeToken string `json:"challenge_token,omitempty"`
 }
 
 // FlexBool handles JSON booleans that may be sent as boolean or integer (0/1) by NPM.
@@ -37,7 +43,9 @@ type ProxyHostLocation struct {
 	ForwardScheme  string `json:"forward_scheme"`
 	ForwardHost    string `json:"forward_host"`
 	ForwardPort    int    `json:"forward_port"`
+	ForwardPath    string `json:"forward_path,omitempty"`
 	AdvancedConfig string `json:"advanced_config,omitempty"`
+	AccessListID   int    `json:"access_list_id,omitempty"`
 }
 
 // ProxyHost represents an existing proxy host record in Nginx Proxy Manager.
@@ -58,6 +66,7 @@ type ProxyHost struct {
 	HTTP2Support          FlexBool               `json:"http2_support"`
 	HSTSEnabled           FlexBool               `json:"hsts_enabled"`
 	HSTSSubdomains        FlexBool               `json:"hsts_subdomains"`
+	TrustForwardedProto   FlexBool               `json:"trust_forwarded_proto"`
 	AdvancedConfig        string                 `json:"advanced_config"`
 	Locations             []ProxyHostLocation    `json:"locations,omitempty"`
 	AccessListID          interface{}            `json:"access_list_id"`
@@ -75,6 +84,7 @@ type ProxyHostRequest struct {
 	SSLForced             bool                   `json:"ssl_forced"`
 	HSTSEnabled           bool                   `json:"hsts_enabled"`
 	HSTSSubdomains        bool                   `json:"hsts_subdomains"`
+	TrustForwardedProto   bool                   `json:"trust_forwarded_proto"`
 	CachingEnabled        bool                   `json:"caching_enabled"`
 	AllowWebsocketUpgrade bool                   `json:"allow_websocket_upgrade"`
 	BlockExploits         bool                   `json:"block_exploits"`
@@ -143,6 +153,45 @@ func ParseAccessListID(v interface{}) int {
 	}
 }
 
+// NormalizeCertificateID safely normalizes certificate_id values to conform
+// to the NPM v2.17.1 JSON schema (integer >= 0 or exact string "new").
+func NormalizeCertificateID(v interface{}) interface{} {
+	if v == nil {
+		return 0
+	}
+	switch val := v.(type) {
+	case int:
+		if val < 0 {
+			return 0
+		}
+		return val
+	case int64:
+		if val < 0 {
+			return 0
+		}
+		return int(val)
+	case float64:
+		if val < 0 {
+			return 0
+		}
+		return int(val)
+	case string:
+		s := strings.TrimSpace(val)
+		if strings.EqualFold(s, "new") {
+			return "new"
+		}
+		if s == "" || s == "0" || strings.EqualFold(s, "none") || strings.EqualFold(s, "off") {
+			return 0
+		}
+		if parsed, err := strconv.Atoi(s); err == nil && parsed >= 0 {
+			return parsed
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
 // Stream represents an existing Layer 4 TCP/UDP stream record in Nginx Proxy Manager.
 type Stream struct {
 	ID             int                    `json:"id"`
@@ -154,6 +203,7 @@ type Stream struct {
 	ForwardingPort int                    `json:"forwarding_port"`
 	TCPForwarding  FlexBool               `json:"tcp_forwarding"`
 	UDPForwarding  FlexBool               `json:"udp_forwarding"`
+	CertificateID  interface{}            `json:"certificate_id,omitempty"`
 	Meta           map[string]interface{} `json:"meta"`
 	Enabled        FlexBool               `json:"enabled"`
 }
@@ -165,6 +215,7 @@ type StreamRequest struct {
 	ForwardingPort int                    `json:"forwarding_port"`
 	TCPForwarding  bool                   `json:"tcp_forwarding"`
 	UDPForwarding  bool                   `json:"udp_forwarding"`
+	CertificateID  interface{}            `json:"certificate_id,omitempty"`
 	Meta           map[string]interface{} `json:"meta"`
 }
 

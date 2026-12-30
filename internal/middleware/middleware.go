@@ -2,9 +2,32 @@ package middleware
 
 import (
 	"fmt"
+	"net"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+// isSafeNginxToken rejects characters that could break out of an Nginx directive or inject directives.
+func isSafeNginxToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == ';' || r == '{' || r == '}' || r == '\'' || r == '"' || r == '\t' || r == '\r' || r == '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidIPOrCIDR(entry string) bool {
+	if net.ParseIP(entry) != nil {
+		return true
+	}
+	_, _, err := net.ParseCIDR(entry)
+	return err == nil
+}
 
 // Config defines declarative Nginx middleware settings for a proxy route.
 type Config struct {
@@ -143,43 +166,109 @@ func GenerateNginxConfig(cfg *Config) string {
 			prefix = "/" + prefix
 		}
 		prefix = strings.TrimRight(prefix, "/")
-		sb.WriteString(fmt.Sprintf("# Middleware: Strip Prefix (%s)\n", prefix))
-		sb.WriteString(fmt.Sprintf("rewrite ^%s/?(.*)$ /$1 break;\n\n", prefix))
+		if isSafeNginxToken(prefix) && !strings.ContainsRune(prefix, ' ') {
+			sb.WriteString(fmt.Sprintf("# Middleware: Strip Prefix (%s)\n", prefix))
+			sb.WriteString(fmt.Sprintf("rewrite ^%s/?(.*)$ /$1 break;\n\n", prefix))
+		}
 	}
 
 	// 2. IP Whitelisting / CIDR Filtering
 	if len(cfg.IPWhitelist) > 0 {
-		sb.WriteString("# Middleware: IP Whitelist / CIDR Filtering\n")
+		var validIPs []string
 		for _, ip := range cfg.IPWhitelist {
-			sb.WriteString(fmt.Sprintf("allow %s;\n", ip))
+			clean := strings.TrimSpace(ip)
+			if isValidIPOrCIDR(clean) {
+				validIPs = append(validIPs, clean)
+			}
 		}
-		sb.WriteString("deny all;\n\n")
+		if len(validIPs) > 0 {
+			sb.WriteString("# Middleware: IP Whitelist / CIDR Filtering\n")
+			for _, ip := range validIPs {
+				sb.WriteString(fmt.Sprintf("allow %s;\n", ip))
+			}
+			sb.WriteString("deny all;\n\n")
+		}
 	}
 
 	// 3. Token-Bucket Rate Limiting
 	if cfg.RateLimit != "" {
-		burst := cfg.RateBurst
-		if burst <= 0 {
-			burst = 10 // sensible default burst
+		rateLimit := strings.TrimSpace(cfg.RateLimit)
+		if isSafeNginxToken(rateLimit) {
+			burst := cfg.RateBurst
+			if burst <= 0 {
+				burst = 10 // sensible default burst
+			}
+			sb.WriteString(fmt.Sprintf("# Middleware: Token-Bucket Rate Limiting (%s)\n", rateLimit))
+			sb.WriteString(fmt.Sprintf("limit_req zone=npm_zone_$server_name burst=%d nodelay;\n\n", burst))
 		}
-		sb.WriteString(fmt.Sprintf("# Middleware: Token-Bucket Rate Limiting (%s)\n", cfg.RateLimit))
-		sb.WriteString(fmt.Sprintf("limit_req zone=npm_zone_$server_name burst=%d nodelay;\n\n", burst))
 	}
 
 	// 4. Automated CORS Headers
 	if cfg.CORS {
+		var safeOrigins []string
+		allowWildcard := false
+		for _, o := range cfg.CORSOrigins {
+			clean := strings.TrimSpace(o)
+			if clean == "*" {
+				allowWildcard = true
+				break
+			}
+			if isSafeNginxToken(clean) && !strings.ContainsRune(clean, ' ') {
+				safeOrigins = append(safeOrigins, clean)
+			}
+		}
+
 		sb.WriteString("# Middleware: Automated CORS Headers\n")
-		sb.WriteString("if ($request_method = 'OPTIONS') {\n")
-		sb.WriteString("    add_header 'Access-Control-Allow-Origin' '$http_origin' always;\n")
-		sb.WriteString("    add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS, PUT, DELETE, PATCH' always;\n")
-		sb.WriteString("    add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization' always;\n")
-		sb.WriteString("    add_header 'Access-Control-Max-Age' 1728000;\n")
-		sb.WriteString("    add_header 'Content-Type' 'text/plain; charset=utf-8';\n")
-		sb.WriteString("    add_header 'Content-Length' 0;\n")
-		sb.WriteString("    return 204;\n")
-		sb.WriteString("}\n")
-		sb.WriteString("add_header 'Access-Control-Allow-Origin' '$http_origin' always;\n")
-		sb.WriteString("add_header 'Access-Control-Allow-Credentials' 'true' always;\n\n")
+		if allowWildcard || len(safeOrigins) == 0 {
+			// Never reflect arbitrary $http_origin with Allow-Credentials: true.
+			sb.WriteString("if ($request_method = 'OPTIONS') {\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Origin' '*' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS, PUT, DELETE, PATCH' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Max-Age' 1728000;\n")
+			sb.WriteString("    add_header 'Content-Type' 'text/plain; charset=utf-8';\n")
+			sb.WriteString("    add_header 'Content-Length' 0;\n")
+			sb.WriteString("    return 204;\n")
+			sb.WriteString("}\n")
+			sb.WriteString("add_header 'Access-Control-Allow-Origin' '*' always;\n\n")
+		} else if len(safeOrigins) == 1 {
+			origin := safeOrigins[0]
+			sb.WriteString("if ($request_method = 'OPTIONS') {\n")
+			sb.WriteString(fmt.Sprintf("    add_header 'Access-Control-Allow-Origin' '%s' always;\n", origin))
+			sb.WriteString("    add_header 'Access-Control-Allow-Credentials' 'true' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS, PUT, DELETE, PATCH' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Max-Age' 1728000;\n")
+			sb.WriteString("    add_header 'Content-Type' 'text/plain; charset=utf-8';\n")
+			sb.WriteString("    add_header 'Content-Length' 0;\n")
+			sb.WriteString("    return 204;\n")
+			sb.WriteString("}\n")
+			sb.WriteString(fmt.Sprintf("add_header 'Access-Control-Allow-Origin' '%s' always;\n", origin))
+			sb.WriteString("add_header 'Vary' 'Origin' always;\n")
+			sb.WriteString("add_header 'Access-Control-Allow-Credentials' 'true' always;\n\n")
+		} else {
+			quoted := make([]string, 0, len(safeOrigins))
+			for _, o := range safeOrigins {
+				quoted = append(quoted, regexp.QuoteMeta(o))
+			}
+			sb.WriteString("set $cors_origin \"\";\n")
+			sb.WriteString(fmt.Sprintf("if ($http_origin ~* \"^(%s)$\") {\n", strings.Join(quoted, "|")))
+			sb.WriteString("    set $cors_origin $http_origin;\n")
+			sb.WriteString("}\n")
+			sb.WriteString("if ($request_method = 'OPTIONS') {\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Origin' $cors_origin always;\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Credentials' 'true' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS, PUT, DELETE, PATCH' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization' always;\n")
+			sb.WriteString("    add_header 'Access-Control-Max-Age' 1728000;\n")
+			sb.WriteString("    add_header 'Content-Type' 'text/plain; charset=utf-8';\n")
+			sb.WriteString("    add_header 'Content-Length' 0;\n")
+			sb.WriteString("    return 204;\n")
+			sb.WriteString("}\n")
+			sb.WriteString("add_header 'Access-Control-Allow-Origin' $cors_origin always;\n")
+			sb.WriteString("add_header 'Vary' 'Origin' always;\n")
+			sb.WriteString("add_header 'Access-Control-Allow-Credentials' 'true' always;\n\n")
+		}
 	}
 
 	// 5. Security & Privacy Headers

@@ -74,6 +74,7 @@ type ContainerProxyConfig struct {
 	HTTP2Support          bool
 	HSTSEnabled           bool
 	HSTSSubdomains        bool
+	TrustForwardedProto   bool
 	AccessListID          string
 	AdvancedConfig        string
 	Locations             []ContainerLocationConfig
@@ -241,6 +242,11 @@ func ParseContainerLabels(c *docker.ContainerInspect, cfg *config.Config) (*Cont
 		hstsSub = parseBool(val, false)
 	}
 
+	trustForwardedProto := false
+	if val, ok := getLabelValue(labels, cfg.LabelPrefix, "trust_forwarded_proto"); ok {
+		trustForwardedProto = parseBool(val, false)
+	}
+
 	// Access list ID
 	accessListID := "0"
 	if val, ok := getLabelValue(labels, cfg.LabelPrefix, "access_list_id", "access_list"); ok {
@@ -368,6 +374,7 @@ func ParseContainerLabels(c *docker.ContainerInspect, cfg *config.Config) (*Cont
 		HTTP2Support:          http2,
 		HSTSEnabled:           hsts,
 		HSTSSubdomains:        hstsSub,
+		TrustForwardedProto:   trustForwardedProto,
 		AccessListID:          accessListID,
 		AdvancedConfig:        advancedConfig,
 		Locations:             customLocations,

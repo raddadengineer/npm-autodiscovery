@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const maxDockerResponseBytes = 10 << 20 // 10 MiB safety cap
+
 // Client is a lightweight Docker Engine API client communicating via Unix socket or TCP.
 type Client struct {
 	httpClient *http.Client
@@ -136,7 +138,7 @@ func (c *Client) GetVersion(ctx context.Context) (*VersionResponse, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxDockerResponseBytes))
 		return nil, fmt.Errorf("version request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -171,7 +173,7 @@ func (c *Client) ListContainers(ctx context.Context, all bool) ([]ContainerSumma
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxDockerResponseBytes))
 		return nil, fmt.Errorf("list containers failed (%d): %s", resp.StatusCode, string(body))
 	}
 
@@ -204,7 +206,7 @@ func (c *Client) InspectContainer(ctx context.Context, containerID string) (*Con
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxDockerResponseBytes))
 		return nil, fmt.Errorf("inspect container returned status %d: %s", resp.StatusCode, string(body))
 	}
 

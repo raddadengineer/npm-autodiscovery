@@ -3,7 +3,7 @@
 # ==============================================================================
 
 # Stage 1: Build binary
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -14,18 +14,18 @@ WORKDIR /build
 RUN apk add --no-cache git ca-certificates tzdata
 
 # Cache Go modules dependencies
-COPY go.mod ./
-# (go.sum if exists)
+COPY go.mod go.sum ./
+RUN go mod download
 COPY . .
 
 # Statically compile single binary with stripped symbols for minimal footprint
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -ldflags="-s -w" -o npm-autodiscovery ./cmd/agent
 
 # Stage 2: Minimal runtime image
-FROM alpine:3.20
+FROM alpine:3.25
 
 # Install runtime dependencies (certificates for HTTPS, tzdata for timezones)
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata
 
 # Create persistent data and application directories
 RUN mkdir -p /data /app
